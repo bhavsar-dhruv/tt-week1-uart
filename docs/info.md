@@ -9,12 +9,12 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-Explain how your project works
+This is the baseline Tiny Tapeout template project (`tt_um_example`) used in Week 1 to verify the RTL-to-GDS flow before adding the 8N1 UART transmitter. It computes the 8-bit combinational sum `uo_out = ui_in + uio_in`.
 
 ## How to test
 
-Explain how to use your project
+Drive two 8-bit values on `ui_in` and `uio_in` (with `uio_oe = 0` so all bidirectional pins act as inputs) and verify `uo_out` equals `(ui_in + uio_in) & 0xFF`.
 
 ## External hardware
 
-List external hardware used in your project (e.g. PMOD, LED display, etc), if any
+None.
