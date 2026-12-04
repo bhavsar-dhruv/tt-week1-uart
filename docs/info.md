@@ -9,12 +9,12 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-This is the baseline Tiny Tapeout template project (`tt_um_example`) used in Week 1 to verify the RTL-to-GDS flow before adding the 8N1 UART transmitter. It computes the 8-bit combinational sum `uo_out = ui_in + uio_in`.
+This project (`tt_um_bhavsar_dhruv_uart_tx`) is an 8N1 UART transmitter running at 50 MHz. Asynchronous control inputs `SEND` (`uio_in[0]`) and `BAUD_FAST` (`uio_in[1]`) pass through 2-flop synchronizers. On a rising edge of `SEND` while `BUSY` (`uo_out[1]`) is low, it latches `DATA` (`ui_in[7:0]`) into a 10-bit shift register (`{1'b1, data, 1'b0}`) and shifts out LSB-first on `TX` (`uo_out[0]`) at either 115200 baud (`BAUD_FAST=0`, 434 clocks/bit) or 1 Mbaud (`BAUD_FAST=1`, 50 clocks/bit).
 
 ## How to test
 
-Drive two 8-bit values on `ui_in` and `uio_in` (with `uio_oe = 0` so all bidirectional pins act as inputs) and verify `uo_out` equals `(ui_in + uio_in) & 0xFF`.
+Hold the byte to transmit on `ui_in[7:0]`, select the baud rate on `uio_in[1]` (`0` = 115200 baud, `1` = 1 Mbaud), and raise `uio_in[0]` (`SEND`) until `uo_out[1]` (`BUSY`) goes high, then lower `SEND`. Decode the 8N1 serial frame on `uo_out[0]` (`TX`).
 
 ## External hardware
 
-None.
+None required (optionally connect a 3.3 V USB-UART adapter to `uo_out[0]`).
