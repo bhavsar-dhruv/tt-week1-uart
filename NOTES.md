@@ -23,6 +23,13 @@ cd test && make -B && python -m cocotb_tools.check_results results.xml && cd ..
 | 28 Nov | `docker pull ghcr.io/librelane/librelane:3.1.0.dev4` | Cached the LibreLane Docker image locally before running `--harden`. |
 | 28 Nov | `./tt/tt_tool.py --pdk ihp-sg13cmos5l --create-user-config && ./tt/tt_tool.py --pdk ihp-sg13cmos5l --harden` | Downloaded `ihp-sg13cmos5l` PDK (`89d42ee...`) and ran all 80 LibreLane stages for `tt_um_example` (`1x1`). |
 | 28 Nov | `./tt/tt_tool.py --pdk ihp-sg13cmos5l --print-stats` | Printed global placement utilisation (`2.787%`) and wire length (`1629 um`). |
+| 04 Dec | `verilator --lint-only -Wall -Isrc src/*.v` | Caught 2 real bugs in `tt_um_bhavsar_dhruv_uart_tx.v` (1-flop sync chain / unused `baud_sync`, reversed `uo_out` bit order) plus `UNUSEDSIGNAL` and `EOFNEWLINE`; fixed until 0 warnings. |
+| 04 Dec | `cd test && make -B && python -m cocotb_tools.check_results results.xml` | Ran 6-test UART cocotb suite (`test_idle_after_reset`, `test_bytes_1mbaud`, `test_bytes_115200`, `test_random_bytes`, `test_frame_length`, `test_send_held_high_sends_once`): `TESTS=6 PASS=6 FAIL=0 SKIP=0`. |
+| 04 Dec | `./tt/tt_tool.py --pdk ihp-sg13cmos5l --create-user-config && ./tt/tt_tool.py --pdk ihp-sg13cmos5l --harden` | Updated `user_config.json` for `8x4` (`1724.16 x 710.64 um`) and hardened UART TX (`241` stdcells, `0.33%` util, `0/0/0` DRC/LVS/ant). |
+| 04 Dec | `ciel enable --pdk-family ihp-sg13cmos5l 89d42ee6d2fd9b50b86a1aada6fee6673c3e6008` | Enabled the downloaded IHP PDK symlink so `make -B GATES=yes` could find `sg13cmos5l_io.v` and `sg13cmos5l_stdcell.v`. |
+| 04 Dec | `fst2vcd test/tb.fst -o /tmp/tb.vcd` | Converted gate-level waveform to VCD to trace the first `X` back to `baud_cnt[5]` (`_321_`) at `t = 0`. |
+| 04 Dec | `cd test && make -B GATES=yes && python -m cocotb_tools.check_results results.xml` | After switching RTL to async `negedge rst_n` and re-hardening, all 6 gate-level tests passed (`TESTS=6 PASS=6 FAIL=0 SKIP=0`). |
+| 04 Dec | `./tt/tt_tool.py --pdk ihp-sg13cmos5l --check-docs && git push` | Updated `docs/info.md` for UART TX, verified docs check, and pushed `fb2d161` to GitHub Actions. |
 
 ## Flow stage -> file -> what it told us
 | Stage | File | Note |
@@ -40,7 +47,24 @@ cd test && make -B && python -m cocotb_tools.check_results results.xml && cd ..
 | Date | Commit | Tiles | Clock | Cells | Util. | Worst setup | Worst hold | DRC/LVS/ant. | Runtime | Result |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 28 Nov | `3aa6a66` | 1x1 | 50 MHz | 87 | 2.84% | +10.30 ns | +7.86 ns | 0/0/0 | 1m08s | template |
-| 04 Dec | `HEAD` | 8x4 | 50 MHz | 241 | 0.33% | +14.68 ns | +0.11 ns | 0/0/0 | ~30m | UART TX (RTL + GL 6/6 PASS) |
+| 04 Dec | `fb2d161` | 8x4 | 50 MHz | 241 | 0.33% | +14.68 ns | +0.11 ns | 0/0/0 | ~30m | UART TX (RTL + GL 6/6 PASS) |
+
+## Gate-level (`GATES=yes`) debugging approach & resolution
+1. **Symptom:** RTL simulation (`make -B`) passed `6/6`, and in gate-level simulation (`make -B GATES=yes`), `test_idle_after_reset` passed (`uo_out = 00000001`), but all 5 active-transmission tests failed with `ValueError: Can't convert LogicArray to int: it contains non-0/1 values` (`uo_out = 000000XX`) mid-start-bit (`700 ns` at 1 Mbaud).
+2. **Ruled out testbench timing races:**
+   - Moved cocotb input drives (`rst_n`, `ui_in`, `uio_in`) to `FallingEdge(dut.clk)` so inputs never change at the exact `posedge clk` timestamp.
+   - Tested compiling with `-gno-specify` to rule out `$setuphold` notifier `X`s in `sg13cmos5l_dfrbpq_1`.
+   - The `X` still appeared at the exact same cycle (`700 ns`, 18 cycles after `BUSY` rose).
+3. **Traced the `X` in `tb.fst`:**
+   - Converted `test/tb.fst` to VCD (`fst2vcd`) and inspected the first `X` transitions.
+   - Traced backward: `uo_out[1:0]` (`shifter[0]` / `busy`) -> `_218_` (`nor4_2`) -> `_216_` (`nand2b_1`) -> `net105` -> `_321_` (`\instanc_1.baud_cnt[5]`, cell `sg13cmos5l_dfrbpq_1`).
+   - Checked `_321_.Q` from `t = 0`: **`baud_cnt[5]` started at `X` at `t = 0` and never cleared during `rst_n = 0`**.
+4. **Root cause (`X`-pessimism with synchronous reset):**
+   - Because the RTL originally used synchronous reset (`always @(posedge clk) if (!rst_n)`), Yosys/ABC tied every flop's hardware `RESET_B` pin to `tiehi` (`1`) and folded `rst_n` into combinational `D` logic (`a21oi_1` `_180_`).
+   - On `baud_cnt[5]`, its own `Q` fed back into its `D` logic in a way that `rst_n = 0` could not mask `X` in 4-state gate-level simulation, so `baud_cnt[5]` stayed `X` through reset and leaked out once `baud_cnt` started counting.
+5. **Fix & verification:**
+   - Switched both `src/tt_um_bhavsar_dhruv_uart_tx.v` and `src/uart_tx.v` to asynchronous active-low reset (`always @(posedge clk or negedge rst_n)`), mapping `rst_n` directly to the hardware `RESET_B` pin on `sg13cmos5l_dfrbpq_1`.
+   - Re-ran Verilator lint, RTL cocotb (`6/6`), `8x4` `--harden` (`241` cells, `0/0/0` DRC/LVS/ant), and `make -B GATES=yes` (`6/6 PASS`).
 
 ## Problems hit and fixes
 - `docs` & `precheck` failed on first push: `info.yaml` `pinout` was empty and `docs/info.md` still had template placeholders. Fixed and verified with `--check-docs` (`3aa6a66`).
