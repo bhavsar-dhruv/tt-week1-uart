@@ -19,6 +19,8 @@ project:
   source_files:
     - "tt_um_bhavsar_dhruv_uart_tx.v"
     - "uart_tx.v"
+    - "uart_rx.v"
+    - "fifo.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
@@ -36,9 +38,9 @@ pinout:
   # Outputs
   uo[0]: "TX"
   uo[1]: "BUSY"
-  uo[2]: ""
-  uo[3]: ""
-  uo[4]: ""
+  uo[2]: "MEM_NONEMPTY"
+  uo[3]: "MEM_FULL"
+  uo[4]: "FRAMING_ERR"
   uo[5]: ""
   uo[6]: ""
   uo[7]: ""
@@ -46,8 +48,8 @@ pinout:
   # Bidirectional pins
   uio[0]: "SEND"
   uio[1]: "BAUD_FAST"
-  uio[2]: ""
-  uio[3]: ""
+  uio[2]: "RX"
+  uio[3]: "LOOPBACK"
   uio[4]: ""
   uio[5]: ""
   uio[6]: ""
