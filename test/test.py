@@ -30,7 +30,7 @@ async def reset(dut):
     cocotb.start_soon(clock.start())
     dut.ena.value = 1
     dut.ui_in.value = 0
-    dut.uio_in.value = 0
+    dut.uio_in.value = 0b0100     # RX (uio_in[2]) idles high
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     await FallingEdge(dut.clk)
@@ -42,14 +42,27 @@ async def send_byte(dut, value, baud_sel):
     """Behave like the RP2350: put data on ui_in, then pulse SEND (uio_in[0])."""
     await FallingEdge(dut.clk)
     dut.ui_in.value = value
-    dut.uio_in.value = (baud_sel << 1) | 0
+    dut.uio_in.value = 0b0100 | (baud_sel << 1) | 0
     await ClockCycles(dut.clk, 2)            # data settles before SEND rises
     await FallingEdge(dut.clk)
-    dut.uio_in.value = (baud_sel << 1) | 1   # SEND high
+    dut.uio_in.value = 0b0100 | (baud_sel << 1) | 1   # SEND high
     while busy_bit(dut) == 0:                # wait until the chip latches the byte
         await RisingEdge(dut.clk)
     await FallingEdge(dut.clk)
-    dut.uio_in.value = (baud_sel << 1) | 0   # SEND low again
+    dut.uio_in.value = 0b0100 | (baud_sel << 1) | 0   # SEND low again
+
+
+async def drive_rx_frame(dut, value, baud_sel, stop_bit=1):
+    """Drive one 8N1 serial frame into RX (uio_in[2]) with LOOPBACK (uio_in[3]) = 1."""
+    clks = CLKS_PER_BIT[baud_sel]
+    base = (1 << 3) | (baud_sel << 1)        # LOOPBACK=1, SEND=0
+    bits = [0] + [(value >> i) & 1 for i in range(8)] + [stop_bit]
+    for b in bits:
+        await FallingEdge(dut.clk)
+        dut.uio_in.value = base | (b << 2)
+        await ClockCycles(dut.clk, clks)
+    await FallingEdge(dut.clk)
+    dut.uio_in.value = base | (1 << 2)       # return RX to idle high
 
 
 async def receive_byte(dut, clks_per_bit, timeout_cycles=200_000):
@@ -141,8 +154,79 @@ async def test_send_held_high_sends_once(dut):
     clks = CLKS_PER_BIT[1]
     await FallingEdge(dut.clk)
     dut.ui_in.value = 0x3C
-    dut.uio_in.value = 0b11                  # fast baud, SEND high and kept high
+    dut.uio_in.value = 0b0111                # RX idle high, fast baud, SEND high and kept high
     got = await receive_byte(dut, clks)
     assert got == 0x3C
     await ClockCycles(dut.clk, 30 * clks)    # three more frame times
     assert tx_bit(dut) == 1 and busy_bit(dut) == 0, "a second frame started"
+
+
+@cocotb.test()
+async def test_rx_to_tx_loopback_1mbaud(dut):
+    """Receive 8N1 bytes on RX into 16-byte FIFO memory and transmit them back out on TX."""
+    await reset(dut)
+    clks = CLKS_PER_BIT[1]
+    payload = [0x55, 0xA3, 0x00, 0xFF]
+
+    async def rx_listener():
+        return [await receive_byte(dut, clks) for _ in payload]
+
+    tx_task = cocotb.start_soon(rx_listener())
+    for b in payload:
+        await drive_rx_frame(dut, b, baud_sel=1)
+        await ClockCycles(dut.clk, clks)
+
+    got = await tx_task
+    assert got == payload, f"loopback mismatch: sent {payload}, got {got}"
+    assert ((int(dut.uo_out.value) >> 4) & 1) == 0, "unexpected framing error"
+
+
+@cocotb.test()
+async def test_rx_to_tx_loopback_115200(dut):
+    """Receive 'Hi' at 115200 baud into memory and transmit it back out on TX."""
+    await reset(dut)
+    clks = CLKS_PER_BIT[0]
+    payload = [0x48, 0x69]
+
+    async def rx_listener():
+        return [await receive_byte(dut, clks) for _ in payload]
+
+    tx_task = cocotb.start_soon(rx_listener())
+    for b in payload:
+        await drive_rx_frame(dut, b, baud_sel=0)
+        await ClockCycles(dut.clk, clks)
+
+    got = await tx_task
+    assert got == payload, f"115200 loopback mismatch: sent {payload}, got {got}"
+
+
+@cocotb.test()
+async def test_host_fifo_burst_and_framing_err(dut):
+    """Push 4 bytes back-to-back into the 16-byte memory while BUSY=1, then check framing error."""
+    await reset(dut)
+    clks = CLKS_PER_BIT[1]
+    burst = [0x11, 0x22, 0x33, 0x44]
+
+    async def rx_listener():
+        return [await receive_byte(dut, clks) for _ in burst]
+
+    tx_task = cocotb.start_soon(rx_listener())
+    for b in burst:
+        await FallingEdge(dut.clk)
+        dut.ui_in.value = b
+        dut.uio_in.value = 0b0110            # RX idle high, fast baud, SEND=0
+        await ClockCycles(dut.clk, 2)
+        await FallingEdge(dut.clk)
+        dut.uio_in.value = 0b0111            # SEND=1 (pushes into FIFO even if TX is busy)
+        await ClockCycles(dut.clk, 3)
+        await FallingEdge(dut.clk)
+        dut.uio_in.value = 0b0110            # SEND=0
+        await ClockCycles(dut.clk, 2)
+
+    got = await tx_task
+    assert got == burst, f"FIFO burst mismatch: expected {burst}, got {got}"
+
+    # Drive a bad frame (stop_bit=0) on RX and confirm FRAMING_ERR (uo_out[4]) latches high
+    await drive_rx_frame(dut, 0xAA, baud_sel=1, stop_bit=0)
+    await ClockCycles(dut.clk, 10)
+    assert ((int(dut.uo_out.value) >> 4) & 1) == 1, "FRAMING_ERR did not assert on bad stop bit"
